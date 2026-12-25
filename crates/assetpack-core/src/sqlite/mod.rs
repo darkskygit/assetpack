@@ -13,7 +13,7 @@ mod statements;
 pub use common::{MerkleMode, MerkleProof, MerkleSummary, SqliteStoreOptions};
 pub(in crate::sqlite) use common::{
   SqliteLayout, StoredObjectRow, codec_to_str, hash_pair, merkle_root_from_hashes, object_record_from_row, prepare_object,
-  schema_statements, verified_object_from_row,
+  schema_statements, validate_page_size, verified_object_from_row,
 };
 #[cfg(feature = "sqlite-pack")]
 pub use pack::{SqlitePack, SqlitePackJournalMode};

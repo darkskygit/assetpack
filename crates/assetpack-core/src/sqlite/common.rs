@@ -11,6 +11,21 @@ pub enum MerkleMode {
 pub struct SqliteStoreOptions {
   pub namespace: Option<String>,
   pub merkle: MerkleMode,
+  /// Optional SQLite page size (power of two in `512..=65536`), applied only
+  /// when initializing a brand-new empty database.
+  pub page_size: Option<u32>,
+}
+
+pub(in crate::sqlite) fn validate_page_size(page_size: Option<u32>) -> Result<Option<u32>> {
+  let Some(size) = page_size else {
+    return Ok(None);
+  };
+  if !size.is_power_of_two() || !(512..=65_536).contains(&size) {
+    return Err(Error::InvalidConfig(format!(
+      "SQLite page_size must be a power of two between 512 and 65536: {size}"
+    )));
+  }
+  Ok(Some(size))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

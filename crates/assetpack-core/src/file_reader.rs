@@ -6,7 +6,8 @@ use std::{
 use sha3::{Digest, Sha3_256};
 
 use crate::{
-  AsyncObjectSource, Error, Hash32, ObjectKind, RecipeData, Result, TransformDecoderRegistry, parse_recipe, recipe::preflight_recipe_limits,
+  AsyncObjectSource, Error, Hash32, ObjectKind, RecipeData, Result, TRANSFORM_ID_NONE, TRANSFORM_VERSION_NONE, TransformDecoderRegistry,
+  parse_recipe, recipe::preflight_recipe_limits,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,13 +55,29 @@ impl<'a, S: crate::ObjectSource + ?Sized> FileReader<'a, S> {
   }
 
   pub fn restore_file(&self, recipe_hash: Hash32, output: &mut dyn Write) -> Result<()> {
+    self.restore_file_verified(recipe_hash, output).map(|_| ())
+  }
+
+  pub fn restore_file_verified(&self, recipe_hash: Hash32, output: &mut dyn Write) -> Result<Hash32> {
     let recipe = self.load_recipe(recipe_hash)?;
-    decode_recipe_streaming(self.decoders, self.source, &recipe, output)
+    decode_recipe_streaming(self.decoders, self.source, &recipe, output)?;
+    Ok(recipe.original_file_hash)
   }
 
   pub fn read_file(&self, recipe_hash: Hash32) -> Result<Vec<u8>> {
+    self.read_file_verified(recipe_hash).map(|(bytes, _)| bytes)
+  }
+
+  pub fn read_file_verified(&self, recipe_hash: Hash32) -> Result<(Vec<u8>, Hash32)> {
     let recipe = self.load_recipe(recipe_hash)?;
-    read_decoded_file_streaming(self.decoders, self.source, &recipe)
+    if recipe.transform_id == TRANSFORM_ID_NONE && recipe.transform_version == TRANSFORM_VERSION_NONE && recipe.chunks.len() == 1 {
+      self.decoders.get(recipe.transform_id, recipe.transform_version)?;
+      let (chunk_hash, expected_len) = recipe.chunks[0];
+      let object = self.source.read_object(&chunk_hash)?.ok_or(Error::ObjectNotFound)?;
+      return verify_single_untransformed_chunk(object, chunk_hash, expected_len, &recipe);
+    }
+    let bytes = read_decoded_file_streaming(self.decoders, self.source, &recipe)?;
+    Ok((bytes, recipe.original_file_hash))
   }
 
   fn load_recipe(&self, recipe_hash: Hash32) -> Result<RecipeData> {
@@ -107,15 +124,31 @@ impl<'a, S: AsyncObjectSource + ?Sized> AsyncFileReader<'a, S> {
   }
 
   pub async fn restore_file(&self, recipe_hash: Hash32, output: &mut dyn Write) -> Result<()> {
+    self.restore_file_verified(recipe_hash, output).await.map(|_| ())
+  }
+
+  pub async fn restore_file_verified(&self, recipe_hash: Hash32, output: &mut dyn Write) -> Result<Hash32> {
     let recipe = self.load_recipe(recipe_hash).await?;
     let stored = self.read_stored_for_recipe(&recipe).await?;
-    decode_recipe(self.decoders, &recipe, stored, output)
+    decode_recipe(self.decoders, &recipe, stored, output)?;
+    Ok(recipe.original_file_hash)
   }
 
   pub async fn read_file(&self, recipe_hash: Hash32) -> Result<Vec<u8>> {
+    self.read_file_verified(recipe_hash).await.map(|(bytes, _)| bytes)
+  }
+
+  pub async fn read_file_verified(&self, recipe_hash: Hash32) -> Result<(Vec<u8>, Hash32)> {
     let recipe = self.load_recipe(recipe_hash).await?;
+    if recipe.transform_id == TRANSFORM_ID_NONE && recipe.transform_version == TRANSFORM_VERSION_NONE && recipe.chunks.len() == 1 {
+      self.decoders.get(recipe.transform_id, recipe.transform_version)?;
+      let (chunk_hash, expected_len) = recipe.chunks[0];
+      let object = self.source.read_object(&chunk_hash).await?.ok_or(Error::ObjectNotFound)?;
+      return verify_single_untransformed_chunk(object, chunk_hash, expected_len, &recipe);
+    }
     let stored = self.read_stored_for_recipe(&recipe).await?;
-    read_decoded_file(self.decoders, &recipe, stored)
+    let bytes = read_decoded_file(self.decoders, &recipe, stored)?;
+    Ok((bytes, recipe.original_file_hash))
   }
 
   async fn load_recipe(&self, recipe_hash: Hash32) -> Result<RecipeData> {
@@ -184,6 +217,47 @@ fn validate_chunk(hash: &Hash32, kind: ObjectKind, actual_len: u64, expected_len
     });
   }
   Ok(())
+}
+
+/// Fast path for single-chunk untransformed recipes: verifies `object.bytes`
+/// against `chunk_hash` (and `original_file_hash`) in place and returns the
+/// original `Vec<u8>` without copying it through a buffering writer.
+fn verify_single_untransformed_chunk(
+  object: crate::VerifiedObject,
+  chunk_hash: Hash32,
+  expected_len: u32,
+  recipe: &RecipeData,
+) -> Result<(Vec<u8>, Hash32)> {
+  if object.hash != chunk_hash {
+    return Err(Error::ObjectHashMismatch {
+      expected: chunk_hash,
+      actual: object.hash,
+    });
+  }
+  let actual_len = object.bytes.len() as u64;
+  validate_chunk(&object.hash, object.kind, actual_len, u64::from(expected_len))?;
+  let actual_hash = Hash32::sha3_256(&object.bytes);
+  if actual_hash != chunk_hash {
+    return Err(Error::ObjectHashMismatch {
+      expected: chunk_hash,
+      actual: actual_hash,
+    });
+  }
+  if recipe.stored_stream_size != u64::from(expected_len) {
+    return Err(Error::InvalidRecipe(format!(
+      "stored stream size mismatch: expected {}, got {}",
+      recipe.stored_stream_size, expected_len
+    )));
+  }
+  if actual_len != recipe.original_file_size || actual_hash != recipe.original_file_hash {
+    return Err(Error::OriginalFileMismatch {
+      expected_size: recipe.original_file_size,
+      actual_size: actual_len,
+      expected_hash: recipe.original_file_hash,
+      actual_hash,
+    });
+  }
+  Ok((object.bytes, recipe.original_file_hash))
 }
 
 fn check_limit(limit: &'static str, maximum: u64, actual: u64) -> Result<()> {
@@ -902,6 +976,197 @@ mod tests {
     assert!(matches!(
       FileReader::new(&wrong_len, &early_registry, FileReadLimits::default()).read_file(recipe_hash),
       Err(Error::RecipeChunkLengthMismatch { .. })
+    ));
+  }
+
+  #[tokio::test]
+  async fn single_chunk_untransformed_fast_path_and_verified_hash_return() {
+    let payload = b"single-chunk untransformed payload";
+    let original_hash = Hash32::sha3_256(payload);
+    let registry = TransformDecoderRegistry::default();
+
+    let (source, recipe_hash) = source_for(
+      &[payload.as_slice()],
+      &[0],
+      payload.len() as u64,
+      original_hash,
+      (TRANSFORM_ID_NONE, TRANSFORM_VERSION_NONE),
+    );
+    let sync_reader = FileReader::new(&source, &registry, FileReadLimits::default());
+    let (bytes, hash) = sync_reader.read_file_verified(recipe_hash).unwrap();
+    assert_eq!(bytes, payload);
+    assert_eq!(hash, original_hash);
+    let mut restored = Vec::new();
+    assert_eq!(
+      sync_reader.restore_file_verified(recipe_hash, &mut restored).unwrap(),
+      original_hash
+    );
+    assert_eq!(restored, payload);
+
+    let async_reader = AsyncFileReader::new(&source, &registry, FileReadLimits::default());
+    let (async_bytes, async_hash) = async_reader.read_file_verified(recipe_hash).await.unwrap();
+    assert_eq!(async_bytes, payload);
+    assert_eq!(async_hash, original_hash);
+    let mut async_restored = Vec::new();
+    assert_eq!(
+      async_reader.restore_file_verified(recipe_hash, &mut async_restored).await.unwrap(),
+      original_hash
+    );
+    assert_eq!(async_restored, payload);
+
+    // Wrong original hash in recipe must still fail on fast path.
+    let (bad_hash_source, bad_hash_recipe) = source_for(
+      &[payload.as_slice()],
+      &[0],
+      payload.len() as u64,
+      Hash32::sha3_256(b"different"),
+      (TRANSFORM_ID_NONE, TRANSFORM_VERSION_NONE),
+    );
+    assert!(matches!(
+      FileReader::new(&bad_hash_source, &registry, FileReadLimits::default()).read_file_verified(bad_hash_recipe),
+      Err(Error::OriginalFileMismatch { .. })
+    ));
+    assert!(matches!(
+      AsyncFileReader::new(&bad_hash_source, &registry, FileReadLimits::default())
+        .read_file_verified(bad_hash_recipe)
+        .await,
+      Err(Error::OriginalFileMismatch { .. })
+    ));
+
+    // Wrong original size in recipe must still fail on fast path.
+    let (bad_size_source, bad_size_recipe) = source_for(
+      &[payload.as_slice()],
+      &[0],
+      payload.len() as u64 + 1,
+      original_hash,
+      (TRANSFORM_ID_NONE, TRANSFORM_VERSION_NONE),
+    );
+    assert!(matches!(
+      FileReader::new(&bad_size_source, &registry, FileReadLimits::default()).read_file_verified(bad_size_recipe),
+      Err(Error::OriginalFileMismatch { .. })
+    ));
+
+    // Unsupported transform version must still fail on fast path.
+    let (bad_ver_source, bad_ver_recipe) = source_for(
+      &[payload.as_slice()],
+      &[0],
+      payload.len() as u64,
+      original_hash,
+      (TRANSFORM_ID_NONE, 9),
+    );
+    assert!(matches!(
+      FileReader::new(&bad_ver_source, &registry, FileReadLimits::default()).read_file_verified(bad_ver_recipe),
+      Err(Error::UnsupportedTransform {
+        id: TRANSFORM_ID_NONE,
+        version: 9
+      })
+    ));
+
+    // A registered custom (TRANSFORM_ID_NONE, 9) decoder must NOT be bypassed by the fast path.
+    struct CustomNoneV9Decoder(Arc<AtomicUsize>);
+    impl crate::TransformDecoder for CustomNoneV9Decoder {
+      fn id(&self) -> u16 {
+        TRANSFORM_ID_NONE
+      }
+      fn version(&self) -> u16 {
+        9
+      }
+      fn decode(&self, input: &mut dyn io::BufRead, output: &mut dyn Write) -> Result<()> {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        io::copy(input, output)?;
+        Ok(())
+      }
+    }
+    let custom_calls = Arc::new(AtomicUsize::new(0));
+    let custom_registry =
+      TransformDecoderRegistry::new([Arc::new(CustomNoneV9Decoder(custom_calls.clone())) as Arc<dyn crate::TransformDecoder>]).unwrap();
+    assert_eq!(
+      FileReader::new(&bad_ver_source, &custom_registry, FileReadLimits::default())
+        .read_file_verified(bad_ver_recipe)
+        .unwrap(),
+      (payload.to_vec(), original_hash)
+    );
+    assert_eq!(custom_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(
+      AsyncFileReader::new(&bad_ver_source, &custom_registry, FileReadLimits::default())
+        .read_file_verified(bad_ver_recipe)
+        .await
+        .unwrap(),
+      (payload.to_vec(), original_hash)
+    );
+    assert_eq!(custom_calls.load(Ordering::Relaxed), 2);
+
+    // Source returning an object with object.hash != chunk_hash must fail with ObjectHashMismatch.
+    struct SpoofedHashSource {
+      recipe_hash: Hash32,
+      recipe: VerifiedObject,
+      spoofed_chunk: VerifiedObject,
+    }
+    impl crate::ObjectSource for SpoofedHashSource {
+      fn read_object(&self, hash: &Hash32) -> Result<Option<VerifiedObject>> {
+        if *hash == self.recipe_hash {
+          Ok(Some(self.recipe.clone()))
+        } else {
+          Ok(Some(self.spoofed_chunk.clone()))
+        }
+      }
+    }
+    impl AsyncObjectSource for SpoofedHashSource {
+      async fn read_object(&self, hash: &Hash32) -> Result<Option<VerifiedObject>> {
+        crate::ObjectSource::read_object(self, hash)
+      }
+    }
+    let spoofed = SpoofedHashSource {
+      recipe_hash,
+      recipe: source.0[&recipe_hash].clone(),
+      spoofed_chunk: VerifiedObject {
+        hash: Hash32::sha3_256(b"other-bytes"),
+        kind: ObjectKind::Chunk,
+        bytes: payload.to_vec(),
+      },
+    };
+    assert!(matches!(
+      FileReader::new(&spoofed, &registry, FileReadLimits::default()).read_file_verified(recipe_hash),
+      Err(Error::ObjectHashMismatch { expected, actual })
+        if expected == original_hash && actual == Hash32::sha3_256(b"other-bytes")
+    ));
+    assert!(matches!(
+      AsyncFileReader::new(&spoofed, &registry, FileReadLimits::default())
+        .read_file_verified(recipe_hash)
+        .await,
+      Err(Error::ObjectHashMismatch { expected, actual })
+        if expected == original_hash && actual == Hash32::sha3_256(b"other-bytes")
+    ));
+
+    // Untrusted source spoofing bytes while claiming matching object.hash == chunk_hash must fail.
+    let (abc_source, abc_recipe) = source_for(
+      &[b"abc".as_slice()],
+      &[0],
+      3,
+      Hash32::sha3_256(b"abc"),
+      (TRANSFORM_ID_NONE, TRANSFORM_VERSION_NONE),
+    );
+    let abc_hash = Hash32::sha3_256(b"abc");
+    let spoofed_bytes = SpoofedHashSource {
+      recipe_hash: abc_recipe,
+      recipe: abc_source.0[&abc_recipe].clone(),
+      spoofed_chunk: VerifiedObject {
+        hash: abc_hash,
+        kind: ObjectKind::Chunk,
+        bytes: b"abd".to_vec(),
+      },
+    };
+    assert!(matches!(
+      FileReader::new(&spoofed_bytes, &registry, FileReadLimits::default()).read_file_verified(abc_recipe),
+      Err(Error::ObjectHashMismatch { expected, actual })
+        if expected == abc_hash && actual == Hash32::sha3_256(b"abd")
+    ));
+    assert!(matches!(
+      AsyncFileReader::new(&spoofed_bytes, &registry, FileReadLimits::default())
+        .read_file_verified(abc_recipe)
+        .await,
+      Err(Error::ObjectHashMismatch { expected, actual })
+        if expected == abc_hash && actual == Hash32::sha3_256(b"abd")
     ));
   }
 }

@@ -79,6 +79,10 @@ impl Pipeline {
     Self { config }
   }
 
+  pub(crate) fn discards_payload(&self) -> bool {
+    self.config.discard_payload
+  }
+
   pub(crate) fn for_evaluation(&self) -> Self {
     Self::new(PipelineConfig {
       discard_payload: true,
@@ -98,11 +102,10 @@ impl Pipeline {
     selector: Option<&TransformSelector>,
     compressor: &dyn ChunkCompressor,
   ) -> Result<PipelinePlan> {
-    let selection = if let Some(selector) = selector {
-      selector.select_with_pipeline(data, hint, original_hash, self, compressor)?
-    } else {
-      TransformSelection::none(data, original_hash)
-    };
+    if let Some(selector) = selector {
+      return selector.select_plan_with_pipeline(data, hint, original_hash, self, compressor);
+    }
+    let selection = TransformSelection::none(data, original_hash);
     self.run_with_selection(selection, hint.extension.as_deref(), compressor)
   }
 
@@ -121,6 +124,16 @@ impl Pipeline {
     extension: Option<&str>,
     compressor: &dyn ChunkCompressor,
   ) -> Result<PipelinePlan> {
+    self.run_with_selection_ref_bounded(selection, extension, compressor, None)
+  }
+
+  pub(crate) fn run_with_selection_ref_bounded(
+    &self,
+    selection: &TransformSelection,
+    extension: Option<&str>,
+    compressor: &dyn ChunkCompressor,
+    retain_budget: Option<u64>,
+  ) -> Result<PipelinePlan> {
     let stored_stream_size = selection.stored_stream.len() as u64;
     let compress_ext = if selection.transform_id == TRANSFORM_ID_NONE {
       extension
@@ -128,8 +141,10 @@ impl Pipeline {
       None
     };
 
-    let mut chunks = Vec::new();
+    let mut chunks: Vec<ChunkPlan> = Vec::new();
     let mut estimated_bytes = 0u64;
+    let mut retain_payloads = !self.config.discard_payload;
+    let mut retained_bytes = 0u64;
     for chunk in self.config.splitter.split_bytes(&selection.stored_stream) {
       let start = chunk.offset;
       let end = start + chunk.length;
@@ -138,7 +153,27 @@ impl Pipeline {
       let (codec, stored) = compressor.compress(hash, slice, compress_ext, self.config.chunk_compression)?;
       let stored_len = stored.len() as u32;
       estimated_bytes += stored_len as u64;
-      let payload = if self.config.discard_payload { None } else { Some(stored) };
+      let payload = if retain_payloads {
+        if let Some(budget) = retain_budget {
+          match retained_bytes.checked_add(stored_len as u64) {
+            Some(next) if next <= budget => {
+              retained_bytes = next;
+              Some(stored)
+            }
+            _ => {
+              retain_payloads = false;
+              for existing in &mut chunks {
+                existing.payload = None;
+              }
+              None
+            }
+          }
+        } else {
+          Some(stored)
+        }
+      } else {
+        None
+      };
       chunks.push(ChunkPlan {
         hash,
         raw_len: chunk.length as u32,
@@ -165,6 +200,21 @@ fn recipe_bytes_len(chunk_count: usize) -> u64 {
   let header = 1 + 8 + 32 + 2 + 2 + 4;
   let per_chunk = 32 + 4;
   (header + per_chunk * chunk_count) as u64
+}
+
+pub(crate) fn retained_payload_bytes(plan: &PipelinePlan) -> u64 {
+  plan
+    .chunks
+    .iter()
+    .filter_map(|chunk| chunk.payload.as_ref())
+    .map(|bytes| bytes.len() as u64)
+    .fold(0u64, u64::saturating_add)
+}
+
+pub(crate) fn clear_payloads(plan: &mut PipelinePlan) {
+  for chunk in &mut plan.chunks {
+    chunk.payload = None;
+  }
 }
 
 #[cfg(test)]
