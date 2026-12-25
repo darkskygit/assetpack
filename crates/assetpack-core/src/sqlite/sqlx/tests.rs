@@ -119,6 +119,82 @@ async fn store_batch_writes_can_share_host_transaction_boundary() {
 }
 
 #[tokio::test]
+async fn page_size_applies_only_to_empty_database_and_validates_bounds() {
+  let pool = memory_pool().await;
+  SqlxStore::from_pool_with_options(
+    pool.clone(),
+    SqliteStoreOptions {
+      page_size: Some(16_384),
+      ..Default::default()
+    },
+  )
+  .await
+  .unwrap();
+  let applied: i64 = sqlx::query_scalar("PRAGMA page_size").fetch_one(&pool).await.unwrap();
+  assert_eq!(applied, 16_384);
+
+  SqlxStore::ensure_schema_with_options(
+    &pool,
+    &SqliteStoreOptions {
+      page_size: Some(8_192),
+      ..Default::default()
+    },
+  )
+  .await
+  .unwrap();
+  let after: i64 = sqlx::query_scalar("PRAGMA page_size").fetch_one(&pool).await.unwrap();
+  assert_eq!(after, 16_384);
+
+  let err = SqlxStore::ensure_schema_with_options(
+    &pool,
+    &SqliteStoreOptions {
+      page_size: Some(1_000),
+      ..Default::default()
+    },
+  )
+  .await
+  .unwrap_err();
+  assert!(matches!(err, Error::InvalidConfig(_)), "{err}");
+
+  // File-backed multi-connection pool applies page_size consistently and persists across reopen.
+  let dir = tempfile::tempdir().unwrap();
+  let path = dir.path().join("page-size.db");
+  let pool_opts = SqliteConnectOptions::new().filename(&path).create_if_missing(true);
+  let multi = SqlitePoolOptions::new()
+    .max_connections(4)
+    .connect_with(pool_opts.clone())
+    .await
+    .unwrap();
+  SqlxStore::from_pool_with_options(
+    multi.clone(),
+    SqliteStoreOptions {
+      page_size: Some(16_384),
+      ..Default::default()
+    },
+  )
+  .await
+  .unwrap();
+  let persisted: i64 = sqlx::query_scalar("PRAGMA page_size").fetch_one(&multi).await.unwrap();
+  assert_eq!(persisted, 16_384);
+  multi.close().await;
+
+  let reopened = SqlitePoolOptions::new().max_connections(2).connect_with(pool_opts).await.unwrap();
+  let reopened_size: i64 = sqlx::query_scalar("PRAGMA page_size").fetch_one(&reopened).await.unwrap();
+  assert_eq!(reopened_size, 16_384);
+  SqlxStore::ensure_schema_with_options(
+    &reopened,
+    &SqliteStoreOptions {
+      page_size: Some(8_192),
+      ..Default::default()
+    },
+  )
+  .await
+  .unwrap();
+  let unchanged: i64 = sqlx::query_scalar("PRAGMA page_size").fetch_one(&reopened).await.unwrap();
+  assert_eq!(unchanged, 16_384);
+}
+
+#[tokio::test]
 async fn merkle_can_be_disabled_for_embedded_store() {
   let pool = memory_pool().await;
   let store = SqlxStore::from_pool_with_options(
@@ -126,6 +202,7 @@ async fn merkle_can_be_disabled_for_embedded_store() {
     SqliteStoreOptions {
       namespace: Some("ipg".into()),
       merkle: MerkleMode::Disabled,
+      ..Default::default()
     },
   )
   .await
@@ -147,6 +224,7 @@ async fn merkle_enabled_store_can_build_and_verify_proof() {
     SqliteStoreOptions {
       namespace: Some("ipg".into()),
       merkle: MerkleMode::Enabled,
+      ..Default::default()
     },
   )
   .await

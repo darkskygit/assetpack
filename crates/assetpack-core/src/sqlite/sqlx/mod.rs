@@ -8,13 +8,14 @@ use std::{
 
 use chrono::Utc;
 use sqlx::{
-  AssertSqlSafe, Executor, QueryBuilder, Row, Sqlite, SqlitePool, Transaction,
+  AssertSqlSafe, Connection as _, Executor, QueryBuilder, Row, Sqlite, SqlitePool, Transaction,
   sqlite::{SqliteConnectOptions, SqlitePoolOptions, SqliteRow},
 };
 use tokio::sync::Mutex;
 
 use super::{
-  MerkleMode, MerkleProof, MerkleSummary, SqliteLayout, SqliteStoreOptions, hash_pair, merkle_root_from_hashes, statements::INTEGRITY_CHECK,
+  MerkleMode, MerkleProof, MerkleSummary, SqliteLayout, SqliteStoreOptions, hash_pair, merkle_root_from_hashes,
+  statements::INTEGRITY_CHECK, validate_page_size,
 };
 use crate::{
   codec::Codec,
@@ -107,8 +108,34 @@ impl SqlxStore {
 
   pub async fn ensure_schema_with_options(pool: &SqlitePool, options: &SqliteStoreOptions) -> Result<()> {
     let tables = SqliteLayout::new(options.namespace.as_deref())?;
+    let requested = validate_page_size(options.page_size)?;
+    let mut conn = pool.acquire().await?;
+    let requested_empty_page_size = if let Some(page_size) = requested {
+      let page_count: i64 = sqlx::query_scalar("PRAGMA page_count").fetch_one(&mut *conn).await?;
+      let schema_count: i64 = sqlx::query_scalar("SELECT count(*) FROM sqlite_master")
+        .fetch_one(&mut *conn)
+        .await?;
+      if page_count == 0 && schema_count == 0 {
+        conn.execute(AssertSqlSafe(format!("PRAGMA page_size = {page_size};"))).await?;
+        Some(page_size)
+      } else {
+        None
+      }
+    } else {
+      None
+    };
+    let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
     for statement in schema_statements(&tables, options.merkle) {
-      pool.execute(AssertSqlSafe(statement)).await?;
+      tx.execute(AssertSqlSafe(statement)).await?;
+    }
+    tx.commit().await?;
+    if let Some(expected) = requested_empty_page_size {
+      let actual: i64 = sqlx::query_scalar("PRAGMA page_size").fetch_one(&mut *conn).await?;
+      if actual != i64::from(expected) {
+        return Err(Error::InvalidConfig(format!(
+          "SQLite page_size initialization conflict: requested {expected}, got {actual}"
+        )));
+      }
     }
     Ok(())
   }

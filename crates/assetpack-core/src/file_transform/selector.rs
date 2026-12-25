@@ -12,7 +12,10 @@ use crate::{
   FastCdcSplitter,
   error::Result,
   hash::Hash32,
-  pipeline::{ChunkCompressionPolicy, ChunkCompressor, DefaultChunkCompressor, Pipeline, PipelineConfig},
+  pipeline::{
+    ChunkCompressionPolicy, ChunkCompressor, DefaultChunkCompressor, Pipeline, PipelineConfig, PipelinePlan, clear_payloads,
+    retained_payload_bytes,
+  },
 };
 
 struct HashingSink {
@@ -122,6 +125,31 @@ impl TransformSelector {
     self.select_with_report(data, hint, original_hash, pipeline, compressor, &mut SelectionReport::default())
   }
 
+  pub(crate) fn select_plan_with_pipeline(
+    &self,
+    data: Vec<u8>,
+    hint: &FileHint,
+    original_hash: Hash32,
+    pipeline: &Pipeline,
+    compressor: &dyn ChunkCompressor,
+  ) -> Result<PipelinePlan> {
+    let (selection, evaluated_plan) = self.select_internal(
+      data,
+      hint,
+      original_hash,
+      pipeline,
+      compressor,
+      &mut SelectionReport::default(),
+      true,
+    )?;
+    if let Some(plan) = evaluated_plan
+      && (pipeline.discards_payload() || plan.chunks.iter().all(|chunk| chunk.payload.is_some()))
+    {
+      return Ok(plan);
+    }
+    pipeline.run_with_selection(selection, hint.extension.as_deref(), compressor)
+  }
+
   pub fn select_with_report(
     &self,
     data: Vec<u8>,
@@ -131,24 +159,51 @@ impl TransformSelector {
     compressor: &dyn ChunkCompressor,
     report: &mut SelectionReport,
   ) -> Result<TransformSelection> {
+    self
+      .select_internal(data, hint, original_hash, pipeline, compressor, report, false)
+      .map(|(selection, _)| selection)
+  }
+
+  #[allow(clippy::too_many_arguments)]
+  fn select_internal(
+    &self,
+    data: Vec<u8>,
+    hint: &FileHint,
+    original_hash: Hash32,
+    pipeline: &Pipeline,
+    compressor: &dyn ChunkCompressor,
+    report: &mut SelectionReport,
+    retain_plan: bool,
+  ) -> Result<(TransformSelection, Option<PipelinePlan>)> {
     *report = SelectionReport::default();
     let original_size = data.len() as u64;
     if !self.config.enabled {
-      return Ok(TransformSelection::none(data, original_hash));
+      return Ok((TransformSelection::none(data, original_hash), None));
     }
     if original_size > self.config.max_transform_bytes {
-      return Ok(TransformSelection::none(data, original_hash));
+      return Ok((TransformSelection::none(data, original_hash), None));
     }
     if self.candidates.is_empty() {
-      return Ok(TransformSelection::none(data, original_hash));
+      return Ok((TransformSelection::none(data, original_hash), None));
     }
     let extension = hint.extension.as_deref();
-    let pipeline = pipeline.for_evaluation();
+    let discard_pipeline = pipeline.for_evaluation();
+    let total_budget = if retain_plan && !pipeline.discards_payload() {
+      Some(self.config.eval.max_buffer_bytes)
+    } else {
+      None
+    };
+    let eval_pipeline = if retain_plan && !pipeline.discards_payload() {
+      pipeline
+    } else {
+      &discard_pipeline
+    };
     let baseline_selection = TransformSelection::none(data, original_hash);
-    let baseline_plan = pipeline.run_with_selection_ref(&baseline_selection, extension, compressor)?;
+    let mut baseline_plan = eval_pipeline.run_with_selection_ref_bounded(&baseline_selection, extension, compressor, total_budget)?;
+    let mut live_retained = retained_payload_bytes(&baseline_plan);
     report.baseline_bytes = Some(baseline_plan.estimated_bytes);
     let threshold = (baseline_plan.estimated_bytes as f64 * (1.0 - self.config.min_gain)).floor();
-    let mut best: Option<(TransformSelection, u64)> = None;
+    let mut best: Option<(TransformSelection, PipelinePlan)> = None;
     let mut context = TransformEncodeContext::default();
 
     for candidate in &self.candidates {
@@ -157,6 +212,7 @@ impl TransformSelector {
         estimated_bytes: None,
         outcome: CandidateOutcome::Skipped,
       };
+      let retain_budget = total_budget.map(|budget| budget.saturating_sub(live_retained));
       let attempt = TransformAttempt {
         transform: candidate.transform.as_ref(),
         data: &baseline_selection.stored_stream,
@@ -165,28 +221,40 @@ impl TransformSelector {
         original_size,
         extension,
         use_quick_check: candidate.use_quick_check,
-        pipeline: &pipeline,
+        pipeline: eval_pipeline,
+        retain_budget,
         compressor,
       };
       if let Some(result) = self.try_transform(attempt, &mut context, &mut candidate_report)? {
-        candidate_report.estimated_bytes = Some(result.1);
-        if (result.1 as f64) <= threshold {
+        let est = result.1.estimated_bytes;
+        candidate_report.estimated_bytes = Some(est);
+        if (est as f64) <= threshold {
           candidate_report.outcome = CandidateOutcome::LargerCandidate;
-          best = pick_best(best, result);
+          let is_better = best.as_ref().is_none_or(|(_, best_plan)| est < best_plan.estimated_bytes);
+          if is_better {
+            if let Some((_, old_best)) = best.take() {
+              live_retained = live_retained.saturating_sub(retained_payload_bytes(&old_best));
+            } else {
+              live_retained = live_retained.saturating_sub(retained_payload_bytes(&baseline_plan));
+              clear_payloads(&mut baseline_plan);
+            }
+            live_retained = live_retained.saturating_add(retained_payload_bytes(&result.1));
+            best = Some(result);
+          }
         } else {
           candidate_report.outcome = CandidateOutcome::InsufficientGain;
         }
       }
       report.candidates.push(candidate_report);
     }
-    if let Some((selection, _)) = best {
+    if let Some((selection, plan)) = best {
       if let Some(candidate) = report.candidates.iter_mut().find(|c| c.transform_id == selection.transform_id) {
         candidate.outcome = CandidateOutcome::Selected;
       }
-      return Ok(selection);
+      return Ok((selection, Some(plan)));
     }
 
-    Ok(baseline_selection)
+    Ok((baseline_selection, Some(baseline_plan)))
   }
 
   fn try_transform(
@@ -194,7 +262,7 @@ impl TransformSelector {
     attempt: TransformAttempt<'_>,
     context: &mut TransformEncodeContext,
     report: &mut CandidateReport,
-  ) -> Result<Option<(TransformSelection, u64)>> {
+  ) -> Result<Option<(TransformSelection, PipelinePlan)>> {
     let TransformAttempt {
       transform,
       data,
@@ -204,6 +272,7 @@ impl TransformSelector {
       extension,
       use_quick_check,
       pipeline,
+      retain_budget,
       compressor,
     } = attempt;
 
@@ -266,14 +335,14 @@ impl TransformSelector {
       stored_stream,
     };
     report.outcome = CandidateOutcome::EvaluationFailed;
-    let plan = match pipeline.run_with_selection_ref(&selection, extension, compressor) {
+    let plan = match pipeline.run_with_selection_ref_bounded(&selection, extension, compressor, retain_budget) {
       Ok(plan) => plan,
       Err(_) => {
         return Ok(None);
       }
     };
 
-    Ok(Some((selection, plan.estimated_bytes)))
+    Ok(Some((selection, plan)))
   }
 }
 
@@ -302,18 +371,6 @@ struct TransformAttempt<'a> {
   extension: Option<&'a str>,
   use_quick_check: bool,
   pipeline: &'a Pipeline,
+  retain_budget: Option<u64>,
   compressor: &'a dyn ChunkCompressor,
-}
-
-fn pick_best(best: Option<(TransformSelection, u64)>, candidate: (TransformSelection, u64)) -> Option<(TransformSelection, u64)> {
-  match best {
-    None => Some(candidate),
-    Some((best_sel, best_est)) => {
-      if candidate.1 < best_est {
-        Some(candidate)
-      } else {
-        Some((best_sel, best_est))
-      }
-    }
-  }
 }

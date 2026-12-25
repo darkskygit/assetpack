@@ -7,7 +7,8 @@ use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 
 use super::{
   MerkleMode, MerkleProof, MerkleSummary, SqliteLayout, SqliteStoreOptions, StoredObjectRow, codec_to_str, hash_pair,
-  merkle_root_from_hashes, object_record_from_row, parse_recipe_checked, prepare_object, schema_statements, verified_object_from_row,
+  merkle_root_from_hashes, object_record_from_row, parse_recipe_checked, prepare_object, schema_statements, validate_page_size,
+  verified_object_from_row,
 };
 use crate::{Codec, Error, Hash32, ObjectKind, ObjectRecord, ObjectSource, Result, VerifiedObject};
 
@@ -34,9 +35,7 @@ impl<'connection> RusqliteStore<'connection> {
 
   pub fn from_connection_with_options(connection: &'connection Connection, options: SqliteStoreOptions) -> Result<Self> {
     let layout = SqliteLayout::new(options.namespace.as_deref())?;
-    for statement in schema_statements(&layout, options.merkle) {
-      connection.execute_batch(&statement)?;
-    }
+    Self::ensure_schema_with_options(connection, &options)?;
     Ok(Self::view(connection, options, layout))
   }
 
@@ -60,8 +59,37 @@ impl<'connection> RusqliteStore<'connection> {
 
   pub fn ensure_schema_with_options(connection: &Connection, options: &SqliteStoreOptions) -> Result<()> {
     let layout = SqliteLayout::new(options.namespace.as_deref())?;
-    for statement in schema_statements(&layout, options.merkle) {
-      connection.execute_batch(&statement)?;
+    let requested = validate_page_size(options.page_size)?;
+    let requested_empty_page_size = if let Some(page_size) = requested {
+      let page_count: i64 = connection.query_row("PRAGMA page_count", [], |row| row.get(0))?;
+      let schema_count: i64 = connection.query_row("SELECT count(*) FROM sqlite_master", [], |row| row.get(0))?;
+      if page_count == 0 && schema_count == 0 {
+        connection.execute_batch(&format!("PRAGMA page_size = {page_size};"))?;
+        Some(page_size)
+      } else {
+        None
+      }
+    } else {
+      None
+    };
+    if connection.is_autocommit() {
+      let tx = rusqlite::Transaction::new_unchecked(connection, rusqlite::TransactionBehavior::Immediate)?;
+      for statement in schema_statements(&layout, options.merkle) {
+        tx.execute_batch(&statement)?;
+      }
+      tx.commit()?;
+    } else {
+      for statement in schema_statements(&layout, options.merkle) {
+        connection.execute_batch(&statement)?;
+      }
+    }
+    if let Some(expected) = requested_empty_page_size {
+      let actual: i64 = connection.query_row("PRAGMA page_size", [], |row| row.get(0))?;
+      if actual != i64::from(expected) {
+        return Err(Error::InvalidConfig(format!(
+          "SQLite page_size initialization conflict: requested {expected}, got {actual}"
+        )));
+      }
     }
     Ok(())
   }
@@ -419,4 +447,118 @@ fn stored_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredObjectRow> {
 
 fn unix_timestamp() -> i64 {
   std::time::UNIX_EPOCH.elapsed().unwrap_or_default().as_secs() as i64
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn page_size_applies_only_to_empty_database_and_validates_bounds() {
+    let conn = Connection::open_in_memory().unwrap();
+    RusqliteStore::from_connection_with_options(
+      &conn,
+      SqliteStoreOptions {
+        page_size: Some(16_384),
+        ..Default::default()
+      },
+    )
+    .unwrap();
+    let applied: i64 = conn.query_row("PRAGMA page_size", [], |row| row.get(0)).unwrap();
+    assert_eq!(applied, 16_384);
+
+    // Re-opening a non-empty database with a different page_size leaves it unchanged.
+    RusqliteStore::ensure_schema_with_options(
+      &conn,
+      &SqliteStoreOptions {
+        page_size: Some(8_192),
+        ..Default::default()
+      },
+    )
+    .unwrap();
+    let after: i64 = conn.query_row("PRAGMA page_size", [], |row| row.get(0)).unwrap();
+    assert_eq!(after, 16_384);
+
+    for invalid in [0, 256, 1_000, 131_072] {
+      let err = RusqliteStore::ensure_schema_with_options(
+        &conn,
+        &SqliteStoreOptions {
+          page_size: Some(invalid),
+          ..Default::default()
+        },
+      )
+      .unwrap_err();
+      assert!(matches!(err, Error::InvalidConfig(_)), "invalid={invalid}: {err}");
+    }
+
+    // File-backed database persists page_size across reopen.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rusqlite-page-size.db");
+    {
+      let file_conn = Connection::open(&path).unwrap();
+      RusqliteStore::from_connection_with_options(
+        &file_conn,
+        SqliteStoreOptions {
+          page_size: Some(16_384),
+          ..Default::default()
+        },
+      )
+      .unwrap();
+      let file_page_size: i64 = file_conn.query_row("PRAGMA page_size", [], |row| row.get(0)).unwrap();
+      assert_eq!(file_page_size, 16_384);
+    }
+    let reopened = Connection::open(&path).unwrap();
+    RusqliteStore::ensure_schema_with_options(
+      &reopened,
+      &SqliteStoreOptions {
+        page_size: Some(8_192),
+        ..Default::default()
+      },
+    )
+    .unwrap();
+    let persisted: i64 = reopened.query_row("PRAGMA page_size", [], |row| row.get(0)).unwrap();
+    assert_eq!(persisted, 16_384);
+  }
+
+  #[test]
+  fn ensure_schema_leaves_connection_in_autocommit_after_busy_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("busy-recovery.db");
+
+    let reader = Connection::open(&path).unwrap();
+    reader.execute_batch("PRAGMA journal_mode = DELETE;").unwrap();
+    reader.execute_batch("CREATE TABLE seed (id INTEGER PRIMARY KEY);").unwrap();
+    reader.execute_batch("BEGIN; SELECT count(*) FROM seed;").unwrap();
+
+    let writer = Connection::open(&path).unwrap();
+    writer.busy_timeout(std::time::Duration::from_millis(50)).unwrap();
+    assert!(RusqliteStore::ensure_schema_with_options(&writer, &SqliteStoreOptions::default()).is_err());
+    assert!(writer.is_autocommit(), "writer must return to autocommit after BUSY");
+
+    reader.execute_batch("COMMIT;").unwrap();
+    RusqliteStore::ensure_schema_with_options(&writer, &SqliteStoreOptions::default()).unwrap();
+    assert!(writer.is_autocommit());
+  }
+
+  #[test]
+  fn rusqlite_store_reads_single_chunk_via_trusted_fast_path() {
+    let conn = Connection::open_in_memory().unwrap();
+    let store = RusqliteStore::from_connection(&conn).unwrap();
+    let payload = b"trusted-internal-store-chunk";
+    let chunk_hash = Hash32::sha3_256(payload);
+    store.put_chunk(chunk_hash, payload, Codec::Raw).unwrap();
+    let recipe = crate::build_recipe(
+      payload.len() as u64,
+      &[(chunk_hash, payload.len() as u32)],
+      chunk_hash,
+      crate::TRANSFORM_ID_NONE,
+      crate::TRANSFORM_VERSION_NONE,
+    );
+    let recipe_hash = Hash32::sha3_256(&recipe);
+    store.put_recipe(recipe_hash, &recipe, Codec::Raw).unwrap();
+
+    let registry = crate::TransformDecoderRegistry::default();
+    let reader = crate::FileReader::new(&store, &registry, crate::FileReadLimits::default());
+    assert_eq!(reader.read_file_verified(recipe_hash).unwrap(), (payload.to_vec(), chunk_hash));
+  }
 }

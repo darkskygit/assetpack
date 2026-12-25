@@ -201,6 +201,7 @@ mod tests {
       SqliteStoreOptions {
         namespace: Some("test".into()),
         merkle: MerkleMode::Disabled,
+        ..Default::default()
       },
     )
     .unwrap()
@@ -297,6 +298,7 @@ mod tests {
       SqliteStoreOptions {
         namespace: Some("test".into()),
         merkle: MerkleMode::Disabled,
+        ..Default::default()
       },
     )
     .unwrap();

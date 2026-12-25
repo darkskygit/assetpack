@@ -8,7 +8,8 @@ pub const SAMPLE_LIMIT: usize = 64 * 1024;
 const COMPRESSED_WHITELIST: &[&str] = &[
   // PDF is a mixed container: let its untransformed chunks use content-based
   // selection instead of forcing Raw for compressible text/vector streams.
-  "jpg", "jpeg", "png", "webp", "zip", "epub", "gz", "tgz", "bz2", "xz", "br", "zst", "mp4", "mov",
+  "jpg", "jpeg", "png", "webp", "avif", "zip", "epub", "gz", "tgz", "bz2", "xz", "br", "zst", "mp4", "mov", "webm", "ogg", "opus", "m4a",
+  "aac", "flac",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -170,6 +171,14 @@ mod tests {
     let (codec, compressed) = compress_auto(&data, Some("jpg")).unwrap();
     assert_eq!(codec, Codec::Raw);
     assert_eq!(compressed, data);
+  }
+
+  #[test]
+  fn auto_respects_extended_media_whitelist() {
+    let compressible = vec![0u8; 4096];
+    for ext in ["avif", "ogg", "opus", "m4a", "aac", "flac", "webm", "AVIF", "OPUS"] {
+      assert_eq!(decide_codec(&compressible, Some(ext)), Codec::Raw, "ext {ext}");
+    }
   }
 
   #[test]
