@@ -4,7 +4,7 @@ package.edition = "2024"
 resolver        = "2"
 
   [workspace.dependencies]
-  assetpack-core = { version = "0.5", path = "crates/assetpack-core", default-features = false }
+  assetpack-core = { version = "0.5.1", path = "crates/assetpack-core", default-features = false }
   brotli = "9.0"
   chrono = "0.4"
   fastcdc = "5.0"
@@ -12,7 +12,7 @@ resolver        = "2"
   futures-util = "0.3"
   hex = "0.4"
   lzma-rust2 = "0.16"
-  precomp2 = "0.3"
+  precomp2 = "0.4"
   rand = "0.10"
   rusqlite = "0.39"
   serde = { version = "1.0", features = ["derive"] }

@@ -1,6 +1,6 @@
 use std::{
   collections::BTreeMap,
-  io::{BufReader, Cursor},
+  io::{BufReader, Cursor, Write},
 };
 
 use assetpack_core::{
@@ -227,6 +227,8 @@ fn base_precomp2_config_defaults_match_precomp2_defaults() {
 fn precomp2_encode_config_enables_features() {
   let config = FileTransformPrecomp2Config::default();
   let encode = crate::common::precomp2_encode_config(&config);
+  assert!(!encode.fast_check);
+  assert!(encode.enable_jpeg);
   assert!(encode.enable_png_webp);
   assert_eq!(encode.max_webp_pixels, 16_777_216);
   assert!(encode.enable_pdf_predictor);
@@ -563,11 +565,8 @@ fn compressed_zero_bombs_fail_bounded_without_full_decompression() {
     assert!(reader.read_file(recipe_hash).is_err(), "{label} bomb must fail");
   }
 
-  // 4. Even under default 4 GiB precomp2 decode budget: (a) a 4 MiB Lit bomb
-  //    paired with recipe.original_file_size = 64 is rejected at the PCF2
-  //    header via decode_for_size tightening (2 MiB cap); (b) a 128 KiB Lit
-  //    bomb (within the 2 MiB floor, > 64 bytes) is stopped on the first
-  //    streamed chunk by FileReader's VerifyingWriter.
+  // 4. Literal streams within the image workspace budget still cannot
+  //    produce more than the recipe length through FileReader.
   let default_cfg = FileTransformConfig::default();
   let default_registry = TransformDecoderRegistry::new(crate::default_decoders(&default_cfg)).unwrap();
 
@@ -602,7 +601,7 @@ fn compressed_zero_bombs_fail_bounded_without_full_decompression() {
   let err_4m = FileReader::new(&source_4m, &default_registry, FileReadLimits::default())
     .read_file(recipe_hash_4m)
     .unwrap_err();
-  assert!(err_4m.to_string().contains("budget"), "{err_4m:?}");
+  assert!(matches!(err_4m, assetpack_core::Error::OriginalFileMismatch { .. }), "{err_4m:?}");
 
   let small_lit_pcf2 = precomp2::encode_bytes(&vec![0u8; 128 * 1024], &precomp2::EncodeConfig::default()).unwrap();
   let stored = crate::common::zstd_compress(&small_lit_pcf2, 3).unwrap();
@@ -667,6 +666,7 @@ fn default_specs_enable_quick_check_and_skip_non_matching_inputs() {
       extension: ext.map(str::to_string),
       head: Some(payload[..8].to_vec()),
     };
+    assert!(!selector.quick_check(&hint));
     let mut report = SelectionReport::default();
     let selection = selector
       .select_with_report(
@@ -774,9 +774,8 @@ fn default_budget_file_reader_rejects_segbomb_via_decode_for_size() {
   let default_registry = TransformDecoderRegistry::new(crate::default_decoders(&default_cfg)).unwrap();
 
   // Valid PCF2 header claiming original_size = 64, single Dflt segment claiming
-  // data_len = 4 MiB. Under FileTransformConfig::default() (4 GiB global
-  // budget), decode_for_size tightens the per-recipe decode budget to max(64 *
-  // 16, 2 MiB) = 2 MiB, so this fails at the segment header.
+  // data_len = 4 MiB. Its frame exceeds precomp2's per-segment input
+  // allowance for a 64-byte original, even with the larger image workspace.
   let mut forged_seg = Vec::new();
   precomp2::Pcf2Header::new(64).encode(&mut forged_seg).unwrap();
   forged_seg.push(precomp2::SegmentKind::Dflt as u8);
@@ -828,4 +827,143 @@ fn default_budget_file_reader_rejects_segbomb_via_decode_for_size() {
       "{label}: unexpected err: {err:?}"
     );
   }
+}
+
+#[test]
+fn selector_probes_jpeg_and_the_full_palm_database_header() {
+  let config = FileTransformConfig::fast();
+  let selector = TransformSelector::new(config.clone(), None, crate::default_specs());
+  let mut palm = vec![0; 68];
+  palm[60..68].copy_from_slice(b"BOOKMOBI");
+  let mut hint = FileHint {
+    size: config.min_size,
+    extension: None,
+    head: Some(palm[..67].to_vec()),
+  };
+  assert!(!selector.quick_check(&hint));
+  hint.head = Some(palm);
+  assert!(selector.quick_check(&hint));
+  hint.head = Some(b"\xff\xd8\xff".to_vec());
+  assert!(selector.quick_check(&hint));
+  hint.size = config.max_transform_bytes + 1;
+  assert!(!selector.quick_check(&hint));
+
+  hint.size = config.min_size;
+  hint.extension = Some("PNG".into());
+  hint.head = None;
+  assert!(selector.quick_check(&hint));
+  hint.head = Some(b"GIF89a".to_vec());
+  assert!(!selector.quick_check(&hint));
+}
+
+fn gradient_png(width: u32, height: u32) -> Vec<u8> {
+  fn write_chunk(png: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+    png.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    png.extend_from_slice(kind);
+    png.extend_from_slice(data);
+    let mut crc = crc32fast::Hasher::new();
+    crc.update(kind);
+    crc.update(data);
+    png.extend_from_slice(&crc.finalize().to_be_bytes());
+  }
+
+  let mut deflate = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+  let mut row = vec![0; width as usize * 3 + 1];
+  for y in 0..height {
+    for (x, pixel) in row[1..].as_chunks_mut::<3>().0.iter_mut().enumerate() {
+      let red = (x as u32 * 255 / width) as u8;
+      let green = (y * 255 / height) as u8;
+      pixel.copy_from_slice(&[red, green, red / 2 + green / 2]);
+    }
+    deflate.write_all(&row).unwrap();
+  }
+  let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+  let mut ihdr = [0; 13];
+  ihdr[..4].copy_from_slice(&width.to_be_bytes());
+  ihdr[4..8].copy_from_slice(&height.to_be_bytes());
+  ihdr[8..10].copy_from_slice(&[8, 2]); // 8-bit RGB
+  write_chunk(&mut png, b"IHDR", &ihdr);
+  write_chunk(&mut png, b"IDAT", &deflate.finish().unwrap());
+  write_chunk(&mut png, b"IEND", &[]);
+  png
+}
+
+fn has_webp_png_segment(stored: &[u8]) -> bool {
+  precomp2::Pcf2File::decode(stored)
+    .unwrap()
+    .segments
+    .iter()
+    .any(|segment| segment.kind == precomp2::SegmentKind::PngIdat as u8 && segment.meta.get(2) == Some(&1))
+}
+
+#[test]
+fn fast_preset_roundtrips_highly_compressed_gradient_png() {
+  let png = gradient_png(2800, 2800);
+  let old_cap = (png.len() as u64 * 16).max(2 * 1024 * 1024);
+  assert!(old_cap < 2800 * 2800 * 3, "PNG is {} bytes", png.len());
+
+  let fast = FileTransformConfig::fast();
+  let registry = TransformDecoderRegistry::new(crate::default_decoders(&fast)).unwrap();
+  let transform = crate::Precomp2Transform::new(&fast);
+  let mut stored = Vec::new();
+  transform.encode(&mut Cursor::new(&png), &mut stored).unwrap();
+  assert!(has_webp_png_segment(&stored));
+
+  let chunk_hash = Hash32::sha3_256(&stored);
+  let recipe = build_recipe(
+    png.len() as u64,
+    &[(chunk_hash, stored.len() as u32)],
+    Hash32::sha3_256(&png),
+    TRANSFORM_ID_PRECOMP2,
+    2,
+  );
+  let recipe_hash = Hash32::sha3_256(&recipe);
+  let source = MemorySource(BTreeMap::from([
+    (
+      chunk_hash,
+      VerifiedObject {
+        hash: chunk_hash,
+        kind: ObjectKind::Chunk,
+        bytes: stored,
+      },
+    ),
+    (
+      recipe_hash,
+      VerifiedObject {
+        hash: recipe_hash,
+        kind: ObjectKind::Recipe,
+        bytes: recipe,
+      },
+    ),
+  ]));
+  assert_eq!(read_file(&source, &registry, recipe_hash), png);
+
+  let mut limited = fast;
+  limited.precomp2.max_total_output = old_cap;
+  let registry = TransformDecoderRegistry::new(crate::default_decoders(&limited)).unwrap();
+  let error = FileReader::new(&source, &registry, FileReadLimits::default())
+    .read_file(recipe_hash)
+    .unwrap_err();
+  assert!(error.to_string().contains("budget"), "{error:?}");
+}
+
+#[test]
+fn fast_preset_skips_webp_above_the_pixel_limit() {
+  let fast = FileTransformConfig::fast();
+  let (width, height) = (3000, 2800);
+  assert!(u64::from(width) * u64::from(height) > fast.precomp2.max_webp_pixels);
+
+  let png = gradient_png(width, height);
+  let transform = crate::Precomp2Transform::new(&fast);
+  let mut stored = Vec::new();
+  transform.encode(&mut Cursor::new(&png), &mut stored).unwrap();
+  assert!(!has_webp_png_segment(&stored));
+
+  let registry = TransformDecoderRegistry::new(crate::default_decoders(&fast)).unwrap();
+  let decoder = registry.get(TRANSFORM_ID_PRECOMP2, 2).unwrap();
+  let mut decoded = Vec::new();
+  decoder
+    .decode_for_size(&mut Cursor::new(stored), &mut decoded, png.len() as u64)
+    .unwrap();
+  assert_eq!(decoded, png);
 }

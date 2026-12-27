@@ -384,7 +384,7 @@ fn shared_object_graph_is_identical_across_mutable_and_sealed_backends() {
   pack.put_objects_batch(&fixture.contract_objects).unwrap();
 
   let connection = rusqlite::Connection::open(directory.path().join("store.db")).unwrap();
-  let store = crate::RusqliteStore::from_connection(&connection).unwrap();
+  let store = crate::sqlite::RusqliteStore::from_connection(&connection).unwrap();
   store.put_objects_batch(&fixture.contract_objects).unwrap();
 
   let plain_bytes = build_plain_bytes(DEFAULT_FORMAT_TAG, fixture.root, fixture.contract_objects.clone()).unwrap();
@@ -424,7 +424,7 @@ fn shared_object_graph_is_identical_across_mutable_and_sealed_backends() {
     let pack = crate::SqlitePack::open(directory.path().join(format!("matrix-pack-{case}.db"))).unwrap();
     pack.put_objects_batch(&objects).unwrap();
     let connection = rusqlite::Connection::open(directory.path().join(format!("matrix-store-{case}.db"))).unwrap();
-    let store = crate::RusqliteStore::from_connection(&connection).unwrap();
+    let store = crate::sqlite::RusqliteStore::from_connection(&connection).unwrap();
     store.put_objects_batch(&objects).unwrap();
     let plain_bytes = SealedPackBuilder::build_plain(DEFAULT_FORMAT_TAG, root, objects.clone()).unwrap();
     let plain = open_plain(&plain_bytes, DEFAULT_FORMAT_TAG);

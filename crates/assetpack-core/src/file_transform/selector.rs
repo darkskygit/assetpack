@@ -102,6 +102,17 @@ impl TransformSelector {
     }
   }
 
+  /// Returns whether an enabled candidate is eligible to attempt encoding.
+  ///
+  /// Callers should fill `hint.size` with the actual input length and supply a
+  /// prefix when available (up to 68 bytes for precomp2). A positive result does
+  /// not guarantee that a transform will save space.
+  pub fn quick_check(&self, hint: &FileHint) -> bool {
+    self.config.enabled
+      && hint.size <= self.config.max_transform_bytes
+      && self.candidates.iter().any(|candidate| candidate.matches_hint(hint))
+  }
+
   pub fn select_bytes(&self, data: Vec<u8>, hint: &FileHint, original_hash: Hash32) -> Result<TransformSelection> {
     let pipeline = Pipeline::new(PipelineConfig {
       splitter: FastCdcSplitter::v1_defaults(),
@@ -214,13 +225,12 @@ impl TransformSelector {
       };
       let retain_budget = total_budget.map(|budget| budget.saturating_sub(live_retained));
       let attempt = TransformAttempt {
-        transform: candidate.transform.as_ref(),
+        candidate,
         data: &baseline_selection.stored_stream,
         hint,
         original_hash,
         original_size,
         extension,
-        use_quick_check: candidate.use_quick_check,
         pipeline: eval_pipeline,
         retain_budget,
         compressor,
@@ -264,19 +274,18 @@ impl TransformSelector {
     report: &mut CandidateReport,
   ) -> Result<Option<(TransformSelection, PipelinePlan)>> {
     let TransformAttempt {
-      transform,
+      candidate,
       data,
       hint,
       original_hash,
       original_size,
       extension,
-      use_quick_check,
       pipeline,
       retain_budget,
       compressor,
     } = attempt;
 
-    if use_quick_check && !transform.quick_check(hint) {
+    if !candidate.matches_hint(hint) {
       return Ok(None);
     }
 
@@ -294,6 +303,7 @@ impl TransformSelector {
       return Ok(None);
     };
 
+    let transform = candidate.transform.as_ref();
     report.outcome = CandidateOutcome::EncodeFailed;
     if transform.encode_with_context(data, &mut spool, context).is_err() {
       return Ok(None);
@@ -309,7 +319,7 @@ impl TransformSelector {
     let mut verify_reader = BufReader::new(&mut verify_reader);
     let mut sink = HashingSink::new();
     report.outcome = CandidateOutcome::DecodeFailed;
-    if transform.decode(&mut verify_reader, &mut sink).is_err() {
+    if transform.decode_for_size(&mut verify_reader, &mut sink, original_size).is_err() {
       return Ok(None);
     }
 
@@ -362,14 +372,19 @@ struct TransformCandidate {
   use_quick_check: bool,
 }
 
+impl TransformCandidate {
+  fn matches_hint(&self, hint: &FileHint) -> bool {
+    !self.use_quick_check || self.transform.quick_check(hint)
+  }
+}
+
 struct TransformAttempt<'a> {
-  transform: &'a dyn FileTransform,
+  candidate: &'a TransformCandidate,
   data: &'a [u8],
   hint: &'a FileHint,
   original_hash: Hash32,
   original_size: u64,
   extension: Option<&'a str>,
-  use_quick_check: bool,
   pipeline: &'a Pipeline,
   retain_budget: Option<u64>,
   compressor: &'a dyn ChunkCompressor,
