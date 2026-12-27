@@ -8,9 +8,9 @@ use assetpack_core::{
   file_transform::{FileHint, FileTransformConfig, FileTransformPrecomp2Config, TransformEncodeContext},
 };
 use lzma_rust2::{DICT_SIZE_MAX, DICT_SIZE_MIN, Lzma2Options, Lzma2Reader, Lzma2Writer};
-use precomp2::{DecodeConfig as Precomp2DecodeConfig, EncodeConfig as Precomp2EncodeConfig};
+use precomp2::{DecodeConfig as Precomp2DecodeConfig, EncodeConfig as Precomp2EncodeConfig, HeaderProbe, probe_header};
 
-use super::{magic_match, precomp2_guard};
+use super::precomp2_guard;
 
 /// Small framing slack above `max_total_output` so tiny valid files (such as a
 /// 68-byte PNG whose PCF2 wrapper is ~143 bytes) still stream cleanly under an
@@ -38,22 +38,19 @@ impl TransformGate {
     self.max_size
   }
 
-  pub(crate) fn quick_check(&self, hint: &FileHint) -> bool {
+  pub(crate) fn quick_check(&self, hint: &FileHint, config: &Precomp2EncodeConfig) -> bool {
     if hint.size < self.min_size || hint.size > self.max_size {
       return false;
     }
-    let ext_ok = hint
+    let probe = hint.head.as_deref().map_or(HeaderProbe::Unknown, probe_header);
+    if probe != HeaderProbe::Unknown {
+      return probe.should_preprocess(config);
+    }
+    hint
       .extension
       .as_deref()
       .map(|ext| self.allow_ext.contains(&ext.to_ascii_lowercase()))
-      .unwrap_or(false);
-    if ext_ok {
-      return true;
-    }
-    let Some(head) = hint.head.as_deref() else {
-      return false;
-    };
-    magic_match(head)
+      .unwrap_or(false)
   }
 }
 
@@ -120,6 +117,9 @@ impl<R: Read> Read for BoundedReader<R> {
 pub(crate) fn precomp2_encode_config(config: &FileTransformPrecomp2Config) -> Precomp2EncodeConfig {
   Precomp2EncodeConfig {
     max_depth: config.max_depth,
+    // Keep support for caller-provided extension hints and direct encodes of headerless streams.
+    fast_check: false,
+    enable_jpeg: true,
     max_expand_ratio: config.max_expand_ratio,
     max_total_output: config.max_total_output,
     enable_png_webp: config.enable_png_webp,
@@ -141,13 +141,17 @@ pub(crate) fn precomp2_decode_config(config: &FileTransformPrecomp2Config) -> Pr
 }
 
 /// Tightens `config.max_total_output` and the intermediate stream cap relative
-/// to a recipe's declared `original_file_size`.
+/// to a recipe's declared `original_file_size`, with room to reconstruct images.
 pub(crate) fn tighten_decode_config(
   config: &Precomp2DecodeConfig,
   max_mid_bytes: u64,
   original_file_size: u64,
+  max_webp_pixels: u64,
 ) -> (Precomp2DecodeConfig, u64) {
-  let size_cap = original_file_size.saturating_mul(16).max(2 * 1024 * 1024);
+  // Lossless image reconstruction can need four bytes per pixel even when the
+  // reconstructed PNG or PDF is small. The configured output cap still wins.
+  let image_floor = max_webp_pixels.saturating_mul(4);
+  let size_cap = original_file_size.saturating_mul(16).max(2 * 1024 * 1024).max(image_floor);
   let max_total_output = config.max_total_output.min(size_cap);
   let tightened_mid = max_mid_bytes.min(max_total_output.saturating_add(MID_STREAM_SLACK_BYTES));
   let mut tightened = config.clone();

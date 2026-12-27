@@ -18,7 +18,7 @@ use common::{
   precomp2_decode_reader, precomp2_encode_bytes, precomp2_encode_config, prepare_precomp2, read_bounded, tighten_decode_config,
   zstd_compress, zstd_decode_precomp2,
 };
-use guards::{magic_match, precomp2_guard};
+use guards::precomp2_guard;
 pub use precomp2::Precomp2Transform;
 pub use precomp2_lzma::Precomp2LzmaTransform;
 pub use precomp2_zstd::Precomp2ZstdTransform;

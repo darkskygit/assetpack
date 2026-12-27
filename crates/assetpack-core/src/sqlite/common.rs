@@ -1,4 +1,6 @@
-use crate::{Codec, Error, Hash32, ObjectKind, ObjectRecord, Result, VerifiedObject, compress, decompress};
+use std::io::Read;
+
+use crate::{Codec, Error, Hash32, ObjectKind, ObjectRecord, Result, VerifiedObject, compress};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MerkleMode {
@@ -158,7 +160,15 @@ pub(in crate::sqlite) fn prepare_object(hash: Hash32, kind: ObjectKind, content:
 pub(in crate::sqlite) fn verified_object_from_row(row: StoredObjectRow) -> Result<VerifiedObject> {
   let kind = ObjectKind::from_i64(row.kind).ok_or_else(|| Error::Integrity("invalid kind".into()))?;
   let expected = u64::try_from(row.decoded_len).map_err(|_| Error::Integrity("negative object size".into()))?;
-  let bytes = decompress(codec_from_str(&row.codec)?, &row.stored_bytes)?;
+  let bytes = match codec_from_str(&row.codec)? {
+    Codec::Raw => row.stored_bytes,
+    Codec::Zstd => {
+      let decoder =
+        zstd::stream::read::Decoder::with_buffer(row.stored_bytes.as_slice()).map_err(|err| Error::Decompress(err.to_string()))?;
+      read_decoded_object(decoder, expected)?
+    }
+    Codec::Brotli => read_decoded_object(brotli::Decompressor::new(row.stored_bytes.as_slice(), 4096), expected)?,
+  };
   let actual = bytes.len() as u64;
   if actual != expected {
     return Err(Error::ObjectLengthMismatch { expected, actual });
@@ -175,6 +185,17 @@ pub(in crate::sqlite) fn verified_object_from_row(row: StoredObjectRow) -> Resul
     kind,
     bytes,
   })
+}
+
+// Read at most one byte beyond the declared size to distinguish overflow
+// from an exact-length stream without fully expanding a corrupt object.
+fn read_decoded_object(reader: impl Read, expected: u64) -> Result<Vec<u8>> {
+  let mut bytes = Vec::new();
+  reader
+    .take(expected.saturating_add(1))
+    .read_to_end(&mut bytes)
+    .map_err(|err| Error::Decompress(err.to_string()))?;
+  Ok(bytes)
 }
 
 pub(in crate::sqlite) fn object_record_from_row(row: StoredObjectRow) -> Result<ObjectRecord> {
@@ -228,5 +249,37 @@ pub(in crate::sqlite) fn merkle_root_from_hashes(hashes: &[Hash32]) -> MerkleSum
   MerkleSummary {
     root: current[0],
     leaf_count: hashes.len() as u64,
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn verified_rows_bound_compressed_output_to_the_declared_length() {
+    let data = vec![0; 1024 * 1024];
+    let hash = Hash32::sha3_256(&data);
+    for codec in [Codec::Zstd, Codec::Brotli] {
+      let stored_bytes = compress(codec, &data).unwrap();
+      let result = verified_object_from_row(StoredObjectRow {
+        hash,
+        kind: ObjectKind::Chunk as i64,
+        decoded_len: 64,
+        codec: codec_to_str(codec).into(),
+        stored_bytes: stored_bytes.clone(),
+      });
+      assert!(matches!(result, Err(Error::ObjectLengthMismatch { expected: 64, actual: 65 })));
+
+      let verified = verified_object_from_row(StoredObjectRow {
+        hash,
+        kind: ObjectKind::Chunk as i64,
+        decoded_len: data.len() as i64,
+        codec: codec_to_str(codec).into(),
+        stored_bytes,
+      })
+      .unwrap();
+      assert_eq!(verified.bytes, data);
+    }
   }
 }

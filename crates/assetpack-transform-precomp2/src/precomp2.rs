@@ -43,7 +43,12 @@ impl TransformDecoder for Precomp2Transform {
   }
 
   fn decode_for_size(&self, input: &mut dyn BufRead, out: &mut dyn Write, original_file_size: u64) -> assetpack_core::Result<()> {
-    let (decode_config, max_mid_bytes) = tighten_decode_config(&self.decode_config, self.max_mid_bytes, original_file_size);
+    let (decode_config, max_mid_bytes) = tighten_decode_config(
+      &self.decode_config,
+      self.max_mid_bytes,
+      original_file_size,
+      self.encode_config.max_webp_pixels,
+    );
     precomp2_decode_reader(input, out, &decode_config, max_mid_bytes)
   }
 }
@@ -63,7 +68,7 @@ impl FileTransform for Precomp2Transform {
     })
   }
   fn quick_check(&self, hint: &FileHint) -> bool {
-    self.gate.quick_check(hint)
+    self.gate.quick_check(hint, &self.encode_config)
   }
 
   fn encode(&self, input: &mut dyn BufRead, out: &mut dyn Write) -> assetpack_core::Result<TransformStats> {
