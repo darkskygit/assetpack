@@ -119,7 +119,9 @@ impl TransformSelector {
       chunk_compression: ChunkCompressionPolicy::Auto,
       discard_payload: true,
     });
-    self.select_with_pipeline(data, hint, original_hash, &pipeline, &DefaultChunkCompressor)
+    self
+      .select_internal(data, hint, original_hash, &pipeline, &DefaultChunkCompressor, None, false)
+      .map(|(selection, _)| selection)
   }
 
   /// Evaluate with the execution pipeline's splitter, policy and compressor;
@@ -144,15 +146,7 @@ impl TransformSelector {
     pipeline: &Pipeline,
     compressor: &dyn ChunkCompressor,
   ) -> Result<PipelinePlan> {
-    let (selection, evaluated_plan) = self.select_internal(
-      data,
-      hint,
-      original_hash,
-      pipeline,
-      compressor,
-      &mut SelectionReport::default(),
-      true,
-    )?;
+    let (selection, evaluated_plan) = self.select_internal(data, hint, original_hash, pipeline, compressor, None, true)?;
     if let Some(plan) = evaluated_plan
       && (pipeline.discards_payload() || plan.chunks.iter().all(|chunk| chunk.payload.is_some()))
     {
@@ -171,7 +165,7 @@ impl TransformSelector {
     report: &mut SelectionReport,
   ) -> Result<TransformSelection> {
     self
-      .select_internal(data, hint, original_hash, pipeline, compressor, report, false)
+      .select_internal(data, hint, original_hash, pipeline, compressor, Some(report), false)
       .map(|(selection, _)| selection)
   }
 
@@ -183,9 +177,13 @@ impl TransformSelector {
     original_hash: Hash32,
     pipeline: &Pipeline,
     compressor: &dyn ChunkCompressor,
-    report: &mut SelectionReport,
+    report: Option<&mut SelectionReport>,
     retain_plan: bool,
   ) -> Result<(TransformSelection, Option<PipelinePlan>)> {
+    // Explicit reports and execution plans need the baseline even without a match.
+    let selection_only = report.is_none() && !retain_plan;
+    let mut ignored_report = SelectionReport::default();
+    let report = report.unwrap_or(&mut ignored_report);
     *report = SelectionReport::default();
     let original_size = data.len() as u64;
     if !self.config.enabled {
@@ -197,6 +195,14 @@ impl TransformSelector {
     if self.candidates.is_empty() {
       return Ok((TransformSelection::none(data, original_hash), None));
     }
+    let first_match = if selection_only {
+      let Some(index) = self.candidates.iter().position(|candidate| candidate.matches_hint(hint)) else {
+        return Ok((TransformSelection::none(data, original_hash), None));
+      };
+      Some(index)
+    } else {
+      None
+    };
     let extension = hint.extension.as_deref();
     let discard_pipeline = pipeline.for_evaluation();
     let total_budget = if retain_plan && !pipeline.discards_payload() {
@@ -217,17 +223,20 @@ impl TransformSelector {
     let mut best: Option<(TransformSelection, PipelinePlan)> = None;
     let mut context = TransformEncodeContext::default();
 
-    for candidate in &self.candidates {
+    for (index, candidate) in self.candidates.iter().enumerate().skip(first_match.unwrap_or(0)) {
       let mut candidate_report = CandidateReport {
         transform_id: candidate.transform.id(),
         estimated_bytes: None,
         outcome: CandidateOutcome::Skipped,
       };
+      if first_match != Some(index) && !candidate.matches_hint(hint) {
+        report.candidates.push(candidate_report);
+        continue;
+      }
       let retain_budget = total_budget.map(|budget| budget.saturating_sub(live_retained));
       let attempt = TransformAttempt {
         candidate,
         data: &baseline_selection.stored_stream,
-        hint,
         original_hash,
         original_size,
         extension,
@@ -276,7 +285,6 @@ impl TransformSelector {
     let TransformAttempt {
       candidate,
       data,
-      hint,
       original_hash,
       original_size,
       extension,
@@ -284,10 +292,6 @@ impl TransformSelector {
       retain_budget,
       compressor,
     } = attempt;
-
-    if !candidate.matches_hint(hint) {
-      return Ok(None);
-    }
 
     report.outcome = CandidateOutcome::BufferUnavailable;
     let mut spool = if original_size <= self.config.max_in_memory_bytes {
@@ -381,11 +385,152 @@ impl TransformCandidate {
 struct TransformAttempt<'a> {
   candidate: &'a TransformCandidate,
   data: &'a [u8],
-  hint: &'a FileHint,
   original_hash: Hash32,
   original_size: u64,
   extension: Option<&'a str>,
   pipeline: &'a Pipeline,
   retain_budget: Option<u64>,
   compressor: &'a dyn ChunkCompressor,
+}
+
+#[cfg(test)]
+mod tests {
+  use std::{
+    io::BufRead,
+    sync::atomic::{AtomicUsize, Ordering},
+  };
+
+  use super::*;
+  use crate::{Codec, Error, TransformDecoder, file_transform::TransformStats};
+
+  struct Candidate {
+    id: u16,
+    eligible: bool,
+    checks: AtomicUsize,
+  }
+
+  impl TransformDecoder for Candidate {
+    fn id(&self) -> u16 {
+      self.id
+    }
+
+    fn version(&self) -> u16 {
+      1
+    }
+
+    fn decode(&self, input: &mut dyn BufRead, out: &mut dyn Write) -> Result<()> {
+      io::copy(input, out)?;
+      Ok(())
+    }
+  }
+
+  impl FileTransform for Candidate {
+    fn quick_check(&self, _: &FileHint) -> bool {
+      self.checks.fetch_add(1, Ordering::Relaxed);
+      self.eligible
+    }
+
+    fn encode(&self, input: &mut dyn BufRead, out: &mut dyn Write) -> Result<TransformStats> {
+      assert!(self.eligible);
+      let bytes = io::copy(input, out)?;
+      Ok(TransformStats {
+        input_bytes: bytes,
+        output_bytes: bytes,
+      })
+    }
+  }
+
+  struct Compressor {
+    calls: AtomicUsize,
+    fail: bool,
+  }
+
+  impl ChunkCompressor for Compressor {
+    fn compress(&self, _: Hash32, data: &[u8], _: Option<&str>, _: ChunkCompressionPolicy) -> Result<(Codec, Vec<u8>)> {
+      self.calls.fetch_add(1, Ordering::Relaxed);
+      if self.fail {
+        return Err(Error::Compress("baseline failed".into()));
+      }
+      Ok((Codec::Raw, data.to_vec()))
+    }
+  }
+
+  #[test]
+  fn selection_only_evaluates_baseline_at_first_match() {
+    for (second_matches, fail, expected_calls) in [(false, true, 0), (true, false, 2), (true, true, 1)] {
+      let first = Arc::new(Candidate {
+        id: 1,
+        eligible: false,
+        checks: AtomicUsize::new(0),
+      });
+      let second = Arc::new(Candidate {
+        id: 2,
+        eligible: second_matches,
+        checks: AtomicUsize::new(0),
+      });
+      let selector = TransformSelector {
+        config: FileTransformConfig::default(),
+        temp_dir: None,
+        candidates: vec![
+          TransformCandidate {
+            transform: first.clone(),
+            use_quick_check: true,
+          },
+          TransformCandidate {
+            transform: second.clone(),
+            use_quick_check: true,
+          },
+        ],
+      };
+      let data = vec![0; 128];
+      let original_hash = Hash32::sha3_256(&data);
+      let hint = FileHint {
+        size: data.len() as u64,
+        extension: Some("bin".into()),
+        head: None,
+      };
+      let pipeline = Pipeline::new(Default::default());
+      let compressor = Compressor {
+        calls: AtomicUsize::new(0),
+        fail,
+      };
+
+      let result = selector.select_internal(data.clone(), &hint, original_hash, &pipeline, &compressor, None, false);
+      if second_matches && fail {
+        assert!(matches!(result, Err(Error::Compress(message)) if message == "baseline failed"));
+      } else {
+        let (selection, plan) = result.unwrap();
+        assert_eq!(selection.transform_id, crate::TRANSFORM_ID_NONE);
+        assert_eq!(selection.stored_stream, data);
+        assert_eq!(plan.is_some(), second_matches);
+      }
+      assert_eq!(compressor.calls.load(Ordering::Relaxed), expected_calls);
+      assert_eq!(first.checks.load(Ordering::Relaxed), 1);
+      assert_eq!(second.checks.load(Ordering::Relaxed), 1);
+
+      if !second_matches {
+        let mut report = SelectionReport::default();
+        let result = selector.select_with_report(data.clone(), &hint, original_hash, &pipeline, &compressor, &mut report);
+        assert!(matches!(result, Err(Error::Compress(message)) if message == "baseline failed"));
+        assert_eq!(compressor.calls.load(Ordering::Relaxed), 1);
+
+        let compressor = Compressor {
+          calls: AtomicUsize::new(0),
+          fail: false,
+        };
+        selector
+          .select_with_report(data, &hint, original_hash, &pipeline, &compressor, &mut report)
+          .unwrap();
+        assert_eq!(compressor.calls.load(Ordering::Relaxed), 1);
+        assert!(report.baseline_bytes.is_some());
+        assert_eq!(report.candidates.len(), 2);
+        assert!(
+          report
+            .candidates
+            .iter()
+            .all(|candidate| candidate.outcome == CandidateOutcome::Skipped)
+        );
+      }
+    }
+  }
 }
